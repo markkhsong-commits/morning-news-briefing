@@ -50,24 +50,45 @@ def gn_ko(q):
 
 
 LOCAL = '(Coquitlam OR "Port Coquitlam" OR "Port Moody" OR "Tri-Cities")'
+
+# 캐나다 익스프레스(밴쿠버 한인 신문, 한국어): ① 자체 RSS 시도 ② 구글뉴스에서 이 사이트만 검색
+CE_NAME = "캐나다 익스프레스"
+CE_FEEDS = ["https://www.canadaexpress.com/feed/", "http://www.canadaexpress.com/feed/"]
+
+
+def ce_feed(keywords):
+    """(RSS 주소 후보들, 주제 키워드, 출처명) — 키워드가 들어간 기사만 사용"""
+    return (CE_FEEDS, keywords, CE_NAME)
+
+
+def ce_search(terms, days=3):
+    return gn_ko(f"site:canadaexpress.com ({terms}) when:{days}d")
 TOPICS = {
     "BC·연방 정부 정책": [
         gn_ca('("B.C. government" OR "British Columbia government" OR "B.C. legislature" OR "B.C. premier" OR "B.C. minister") (policy OR announces OR legislation OR funding) when:1d'),
         gn_ca('Canada ("federal government" OR "Government of Canada" OR Ottawa) (policy OR announces OR legislation OR budget) when:1d'),
         "https://www.cbc.ca/webfeed/rss/rss-politics",
+        ce_feed(["정부", "정책", "연방", "주정부", "BC", "총리", "장관", "이민", "세금", "예산", "법안"]),
+        ce_search("정부 OR 정책 OR 연방 OR 주정부 OR 이민 OR 세금"),
     ],
     "광역밴쿠버 부동산": [
         gn_ca('("Metro Vancouver" OR Vancouver OR "B.C.") ("real estate" OR "housing market" OR housing OR rent OR mortgage) when:1d'),
         gn_ca('("B.C." OR Canada) ("housing policy" OR "Bank of Canada" OR "interest rate" OR "home sales") when:1d'),
+        ce_feed(["부동산", "주택", "집값", "렌트", "임대", "모기지", "콘도", "매매", "금리"]),
+        ce_search("부동산 OR 주택 OR 집값 OR 렌트 OR 모기지"),
     ],
     "코퀴틀람 개발·행사": [
         gn_ca(LOCAL + ' (development OR rezoning OR "city council" OR transit OR construction OR plan) when:3d'),
         gn_ca(LOCAL + ' (event OR festival OR community OR "this weekend") when:3d'),
+        ce_feed(["코퀴틀람", "포트무디", "트라이시티", "버나비", "개발", "행사", "축제", "재개발", "시의회", "교통"]),
+        ce_search("코퀴틀람 OR 포트무디 OR 트라이시티 OR 버나비 OR 행사 OR 축제 OR 개발"),
     ],
     "코퀴틀람·광역밴쿠버 사건·사고": [
         gn_ca('(Coquitlam OR "Port Coquitlam" OR "Port Moody" OR Burnaby OR "Tri-Cities") (police OR RCMP OR fire OR crash OR collision OR closure OR emergency) when:1d'),
         gn_ca('("Metro Vancouver" OR Vancouver OR Surrey OR Burnaby) (fatal OR evacuation OR "road closure" OR wildfire OR "storm warning" OR major) when:1d'),
         "https://www.cbc.ca/webfeed/rss/rss-canada-britishcolumbia",
+        ce_feed(["사건", "사고", "경찰", "체포", "화재", "범죄", "폭행", "실종", "도로", "폐쇄", "경보"]),
+        ce_search("사건 OR 사고 OR 경찰 OR 화재 OR 범죄 OR 체포"),
     ],
     "한국 AI·반도체 동향": [
         gn_ko("AI 반도체 시장 동향 when:1d"),
@@ -78,7 +99,7 @@ TOPICS = {
 DEFAULT_MAX_AGE_HOURS = 30            # 기본: 최근 30시간 이내 기사만
 TOPIC_MAX_AGE = {"코퀴틀람 개발·행사": 72}  # 지역 소식은 드물어서 3일까지 허용
 PER_FEED = 6                          # 검색어(피드)당 최대 기사 수
-MAX_PER_TOPIC = 14
+MAX_PER_TOPIC = 30
 
 WMO = {
     0: ("맑음", "☀️"), 1: ("대체로 맑음", "🌤️"), 2: ("구름 조금", "⛅"), 3: ("흐림", "☁️"),
@@ -180,29 +201,43 @@ def collect_news():
     for topic, urls in TOPICS.items():
         max_age = TOPIC_MAX_AGE.get(topic, DEFAULT_MAX_AGE_HOURS) * 3600
         seen, items = set(), []
-        for url in urls:
+        for src_def in urls:
+            kws, default_src = None, ""
+            if isinstance(src_def, tuple):
+                cand_urls, kws, default_src = src_def
+            else:
+                cand_urls = [src_def]
+            entries = []
+            for u in cand_urls:
+                entries = fetch_feed(u)
+                if entries:
+                    break
             taken = 0
-            for e in fetch_feed(url):
+            for e in entries:
                 if taken >= PER_FEED:
                     break
                 pp = e.get("published_parsed")
                 if pp and now_ts - calendar.timegm(pp) > max_age:
                     continue
                 title = clean(e.get("title", ""))
-                source = ""
-                if " - " in title:
+                source = default_src
+                if " - " in title and not default_src:
                     title, source = title.rsplit(" - ", 1)
+                snippet = clean(e.get("summary", ""))
+                if kws and not any(k in (title + " " + snippet) for k in kws):
+                    continue
                 key = re.sub(r"\W", "", title)[:18].lower()
                 if not title or key in seen:
                     continue
                 seen.add(key)
-                snippet = clean(e.get("summary", ""))
                 if snippet.startswith(title[:10]):
                     snippet = ""
                 items.append({"id": f"n{counter}", "title": title, "source": source,
                               "link": e.get("link", ""), "snippet": snippet[:200]})
                 counter += 1
                 taken += 1
+            if default_src:
+                print(f"  ↳ {default_src} 자체 RSS: 항목 {len(entries)}건 중 {taken}건 사용")
         news[topic] = items[:MAX_PER_TOPIC]
         print(f"[{topic}] {len(news[topic])}건 수집")
     return news
@@ -356,6 +391,7 @@ def pick_items(news, key):
     prompt = f"""아래는 주제별 뉴스 제목 목록입니다. 독자는 캐나다 BC주 코퀴틀람(광역밴쿠버) 거주자입니다.
 각 주제에서 가장 중요하고 독자 생활과 관련 깊은 기사 {CANDIDATES_PER_TOPIC}개의 id를 중요도 순서로 고르세요.
 - 같은 사건을 다룬 중복 기사는 하나만 고르세요.
+- 출처가 '캐나다 익스프레스'(밴쿠버 한인 신문)인 기사는 독자에게 특히 유용하니, 중요도가 비슷하면 우선 선택하세요.
 - 내용이 충실한 보도 기사를 우선하고, 영상·라이브블로그·단신 모음·칼럼 제목은 뒤로 미루세요.
 - 지역 소식은 코퀴틀람·포트코퀴틀람·포트무디·버나비 등 인근 소식을 우선하세요.
 - 오직 JSON만 출력: {{"picks": {{"주제명": ["n0", "n3"]}}}}
